@@ -112,6 +112,52 @@ uv run pytest
 
 For all further detail, check out the [Contributing Page](CONTRIBUTING.md)
 
+### Building from source and running the tests
+
+These steps work on Linux, macOS and Windows.
+
+1. Install Python 3.11 or newer and [git](https://git-scm.com/downloads).
+2. Install uv:
+
+   ```shell
+   # Linux / macOS
+   curl -LsSf https://astral.sh/uv/install.sh | sh
+   # Windows (PowerShell)
+   powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+   ```
+
+3. Clone the repository and install all dependencies (uv creates a `.venv`
+   folder and installs the `dev` and `integrations` dependency groups):
+
+   ```shell
+   git clone https://github.com/strawberry-graphql/strawberry
+   cd strawberry
+   uv sync
+   ```
+
+4. Build the package (the wheel and sdist are written to `dist/`):
+
+   ```shell
+   uv build
+   ```
+
+5. Run the test suite (`-n auto` runs the tests in parallel; omit it to run
+   them in a single process):
+
+   ```shell
+   uv run pytest -n auto
+   ```
+
+   To run a single test file, pass its path, for example
+   `uv run pytest tests/utils/test_typing.py -q`.
+
+6. Optionally run the linter and the type checker:
+
+   ```shell
+   uv run ruff check .
+   uv run mypy --config-file mypy.ini
+   ```
+
 
 ### Pre commit
 
