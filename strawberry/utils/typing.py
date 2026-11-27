@@ -189,13 +189,92 @@ def get_parameters(annotation: type) -> tuple[object] | tuple[()]:
     return ()  # pragma: no cover
 
 
+def _get_subscript_slice(expr: ast.Subscript) -> ast.expr:
+    """Return the slice of a subscript, unwrapping `ast.Index` on old Pythons."""
+    if hasattr(ast, "Index") and isinstance(expr.slice, ast.Index):
+        return cast("Any", expr.slice).value
+
+    return expr.slice
+
+
+def _is_type_name_in_namespaces(
+    type_name: str,
+    globalns: dict | None,
+    localns: dict | None,
+) -> bool:
+    """Return True if `type_name` is already defined in one of the namespaces."""
+    return bool(
+        (globalns and type_name in globalns) or (localns and type_name in localns)
+    )
+
+
+def _get_namespace_from_lazy_alias(
+    expr: ast.Name,
+    globalns: dict | None,
+    localns: dict | None,
+) -> dict[str, Any]:
+    """Resolve a name that refers to a module-level lazy alias.
+
+    A name may refer to a module-level lazy alias such as
+    `LazyUser = Annotated["User", strawberry.lazy("module")]`, whose target
+    only exists under `TYPE_CHECKING`. Resolve the alias target through its
+    lazy reference so that _eval_type can resolve the inner forward ref.
+    """
+    from strawberry.types.lazy_type import StrawberryLazyReference
+
+    extra: dict[str, Any] = {}
+
+    alias = (localns or {}).get(expr.id, (globalns or {}).get(expr.id))
+    if (
+        get_origin(alias) is Annotated
+        and (alias_args := get_args(alias))
+        and isinstance(alias_args[0], ForwardRef)
+    ):
+        type_name = alias_args[0].__forward_arg__
+        already_resolved = _is_type_name_in_namespaces(type_name, globalns, localns)
+        for arg in alias_args[1:]:
+            if isinstance(arg, StrawberryLazyReference) and not already_resolved:
+                extra[type_name] = arg.resolve_forward_ref(alias_args[0])
+
+    return extra
+
+
+def _get_namespace_from_annotated(
+    expr: ast.Subscript,
+    globalns: dict | None,
+    localns: dict | None,
+) -> dict[str, Any]:
+    """Resolve the lazy types referenced by an `Annotated[...]` subscript."""
+    from strawberry.types.lazy_type import StrawberryLazyReference
+
+    extra: dict[str, Any] = {}
+
+    args: list[str] = []
+    for elt in cast("ast.Tuple", _get_subscript_slice(expr)).elts:
+        extra.update(_get_namespace_from_ast(elt, globalns, localns))
+        args.append(ast.unparse(elt))
+
+    # When using forward refs, the whole
+    # Annotated[SomeType, strawberry.lazy("type.module")] is a forward ref,
+    # and trying to _eval_type on it will fail. Take a different approach
+    # here to resolve lazy types by execing the annotated args, resolving the
+    # type directly and then adding it to extra namespace, so that _eval_type
+    # can properly resolve it later
+    type_name = args[0].strip(" '\"\n")
+    already_resolved = _is_type_name_in_namespaces(type_name, globalns, localns)
+    for arg in args[1:]:
+        evaled_arg = eval(arg, globalns, localns)  # noqa: S307
+        if isinstance(evaled_arg, StrawberryLazyReference) and not already_resolved:
+            extra[type_name] = evaled_arg.resolve_forward_ref(ForwardRef(type_name))
+
+    return extra
+
+
 def _get_namespace_from_ast(
     expr: ast.Expr | ast.expr,
     globalns: dict | None = None,
     localns: dict | None = None,
 ) -> dict[str, Any]:
-    from strawberry.types.lazy_type import StrawberryLazyReference
-
     extra: dict[str, Any] = {}
 
     if isinstance(expr, ast.Expr) and isinstance(
@@ -206,32 +285,13 @@ def _get_namespace_from_ast(
         for elt in (expr.left, expr.right):
             extra.update(_get_namespace_from_ast(elt, globalns, localns))
     elif isinstance(expr, ast.Name):
-        # A name may refer to a module-level lazy alias such as
-        # `LazyUser = Annotated["User", strawberry.lazy("module")]`, whose target
-        # only exists under `TYPE_CHECKING`. Resolve the alias target through its
-        # lazy reference so that _eval_type can resolve the inner forward ref.
-        alias = (localns or {}).get(expr.id, (globalns or {}).get(expr.id))
-        if (
-            get_origin(alias) is Annotated
-            and (alias_args := get_args(alias))
-            and isinstance(alias_args[0], ForwardRef)
-        ):
-            type_name = alias_args[0].__forward_arg__
-            already_resolved = (globalns and type_name in globalns) or (
-                localns and type_name in localns
-            )
-            for arg in alias_args[1:]:
-                if isinstance(arg, StrawberryLazyReference) and not already_resolved:
-                    extra[type_name] = arg.resolve_forward_ref(alias_args[0])
+        extra.update(_get_namespace_from_lazy_alias(expr, globalns, localns))
     elif (
         isinstance(expr, ast.Subscript)
         and isinstance(expr.value, ast.Name)
         and expr.value.id == "Union"
     ):
-        if hasattr(ast, "Index") and isinstance(expr.slice, ast.Index):
-            expr_slice = cast("Any", expr.slice).value
-        else:
-            expr_slice = expr.slice
+        expr_slice = _get_subscript_slice(expr)
 
         for elt in cast("ast.Tuple", expr_slice).elts:
             extra.update(_get_namespace_from_ast(elt, globalns, localns))
@@ -246,36 +306,9 @@ def _get_namespace_from_ast(
         and isinstance(expr.value, ast.Name)
         and expr.value.id == "Annotated"
     ):
-        if hasattr(ast, "Index") and isinstance(expr.slice, ast.Index):
-            expr_slice = cast("Any", expr.slice).value
-        else:
-            expr_slice = expr.slice
-
-        args: list[str] = []
-        for elt in cast("ast.Tuple", expr_slice).elts:
-            extra.update(_get_namespace_from_ast(elt, globalns, localns))
-            args.append(ast.unparse(elt))
-
-        # When using forward refs, the whole
-        # Annotated[SomeType, strawberry.lazy("type.module")] is a forward ref,
-        # and trying to _eval_type on it will fail. Take a different approach
-        # here to resolve lazy types by execing the annotated args, resolving the
-        # type directly and then adding it to extra namespace, so that _eval_type
-        # can properly resolve it later
-        type_name = args[0].strip(" '\"\n")
-        already_resolved = (globalns and type_name in globalns) or (
-            localns and type_name in localns
-        )
-        for arg in args[1:]:
-            evaled_arg = eval(arg, globalns, localns)  # noqa: S307
-            if isinstance(evaled_arg, StrawberryLazyReference) and not already_resolved:
-                extra[type_name] = evaled_arg.resolve_forward_ref(ForwardRef(type_name))
-
+        extra.update(_get_namespace_from_annotated(expr, globalns, localns))
     elif isinstance(expr, ast.Subscript):
-        if hasattr(ast, "Index") and isinstance(expr.slice, ast.Index):
-            expr_slice = cast("Any", expr.slice).value
-        else:
-            expr_slice = expr.slice
+        expr_slice = _get_subscript_slice(expr)
 
         if isinstance(expr_slice, ast.Tuple):
             for elt in expr_slice.elts:
