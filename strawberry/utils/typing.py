@@ -237,7 +237,7 @@ def _get_namespace_from_lazy_alias(
     """
     from strawberry.types.lazy_type import StrawberryLazyReference
 
-    extra: dict[str, Any] = {}
+    resolved_types: dict[str, Any] = {}
 
     alias = (localns or {}).get(expr.id, (globalns or {}).get(expr.id))
     if (
@@ -249,9 +249,9 @@ def _get_namespace_from_lazy_alias(
         already_resolved = _is_type_name_in_namespaces(type_name, globalns, localns)
         for arg in alias_args[1:]:
             if isinstance(arg, StrawberryLazyReference) and not already_resolved:
-                extra[type_name] = arg.resolve_forward_ref(alias_args[0])
+                resolved_types[type_name] = arg.resolve_forward_ref(alias_args[0])
 
-    return extra
+    return resolved_types
 
 
 def _get_namespace_from_annotated(
@@ -262,27 +262,29 @@ def _get_namespace_from_annotated(
     """Resolve the lazy types referenced by an `Annotated[...]` subscript."""
     from strawberry.types.lazy_type import StrawberryLazyReference
 
-    extra: dict[str, Any] = {}
+    resolved_types: dict[str, Any] = {}
 
     args: list[str] = []
     for elt in cast("ast.Tuple", _get_subscript_slice(expr)).elts:
-        extra.update(_get_namespace_from_ast(elt, globalns, localns))
+        resolved_types.update(_get_namespace_from_ast(elt, globalns, localns))
         args.append(ast.unparse(elt))
 
     # When using forward refs, the whole
     # Annotated[SomeType, strawberry.lazy("type.module")] is a forward ref,
     # and trying to _eval_type on it will fail. Take a different approach
     # here to resolve lazy types by execing the annotated args, resolving the
-    # type directly and then adding it to extra namespace, so that _eval_type
+    # type directly and then adding it to the resolved types, so that _eval_type
     # can properly resolve it later
     type_name = args[0].strip(" '\"\n")
     already_resolved = _is_type_name_in_namespaces(type_name, globalns, localns)
     for arg in args[1:]:
         evaled_arg = eval(arg, globalns, localns)  # noqa: S307
         if isinstance(evaled_arg, StrawberryLazyReference) and not already_resolved:
-            extra[type_name] = evaled_arg.resolve_forward_ref(ForwardRef(type_name))
+            resolved_types[type_name] = evaled_arg.resolve_forward_ref(
+                ForwardRef(type_name)
+            )
 
-    return extra
+    return resolved_types
 
 
 def _get_namespace_from_ast(
@@ -290,36 +292,38 @@ def _get_namespace_from_ast(
     globalns: dict | None = None,
     localns: dict | None = None,
 ) -> dict[str, Any]:
-    extra: dict[str, Any] = {}
+    resolved_types: dict[str, Any] = {}
 
     if isinstance(expr, ast.Expr) and isinstance(
         expr.value, (ast.BinOp, ast.Name, ast.Subscript)
     ):
-        extra.update(_get_namespace_from_ast(expr.value, globalns, localns))
+        resolved_types.update(_get_namespace_from_ast(expr.value, globalns, localns))
     elif isinstance(expr, ast.BinOp):
         for elt in (expr.left, expr.right):
-            extra.update(_get_namespace_from_ast(elt, globalns, localns))
+            resolved_types.update(_get_namespace_from_ast(elt, globalns, localns))
     elif isinstance(expr, ast.Name):
-        extra.update(_get_namespace_from_lazy_alias(expr, globalns, localns))
+        resolved_types.update(_get_namespace_from_lazy_alias(expr, globalns, localns))
     elif _is_subscript_of(expr, {"Union"}):
         expr_slice = _get_subscript_slice(expr)
 
         for elt in cast("ast.Tuple", expr_slice).elts:
-            extra.update(_get_namespace_from_ast(elt, globalns, localns))
+            resolved_types.update(_get_namespace_from_ast(elt, globalns, localns))
     elif _is_subscript_of(expr, {"list", "List"}):
-        extra.update(_get_namespace_from_ast(expr.slice, globalns, localns))
+        resolved_types.update(_get_namespace_from_ast(expr.slice, globalns, localns))
     elif _is_subscript_of(expr, {"Annotated"}):
-        extra.update(_get_namespace_from_annotated(expr, globalns, localns))
+        resolved_types.update(_get_namespace_from_annotated(expr, globalns, localns))
     elif isinstance(expr, ast.Subscript):
         expr_slice = _get_subscript_slice(expr)
 
         if isinstance(expr_slice, ast.Tuple):
             for elt in expr_slice.elts:
-                extra.update(_get_namespace_from_ast(elt, globalns, localns))
+                resolved_types.update(_get_namespace_from_ast(elt, globalns, localns))
         else:
-            extra.update(_get_namespace_from_ast(expr_slice, globalns, localns))
+            resolved_types.update(
+                _get_namespace_from_ast(expr_slice, globalns, localns)
+            )
 
-    return extra
+    return resolved_types
 
 
 def eval_type(
@@ -343,12 +347,12 @@ def eval_type(
 
         type_ = ForwardRef(ast.unparse(ast_obj))
 
-        extra: dict[str, Any] = {}
+        eval_type_kwargs: dict[str, Any] = {}
 
         if sys.version_info >= (3, 13):
-            extra = {"type_params": None}
+            eval_type_kwargs = {"type_params": None}
 
-        return _eval_type(type_, globalns, localns, **extra)
+        return _eval_type(type_, globalns, localns, **eval_type_kwargs)
 
     origin = get_origin(type_)
     if origin is not None:
