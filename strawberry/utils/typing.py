@@ -197,6 +197,17 @@ def _get_subscript_slice(expr: ast.Subscript) -> ast.expr:
     return expr.slice
 
 
+def _is_subscript_of(
+    expr: ast.Expr | ast.expr, names: set[str]
+) -> TypeGuard[ast.Subscript]:
+    """Return True if `expr` is a subscript like `Name[...]` with Name in `names`."""
+    return (
+        isinstance(expr, ast.Subscript)
+        and isinstance(expr.value, ast.Name)
+        and expr.value.id in names
+    )
+
+
 def _is_type_name_in_namespaces(
     type_name: str,
     globalns: dict | None,
@@ -286,26 +297,14 @@ def _get_namespace_from_ast(
             extra.update(_get_namespace_from_ast(elt, globalns, localns))
     elif isinstance(expr, ast.Name):
         extra.update(_get_namespace_from_lazy_alias(expr, globalns, localns))
-    elif (
-        isinstance(expr, ast.Subscript)
-        and isinstance(expr.value, ast.Name)
-        and expr.value.id == "Union"
-    ):
+    elif _is_subscript_of(expr, {"Union"}):
         expr_slice = _get_subscript_slice(expr)
 
         for elt in cast("ast.Tuple", expr_slice).elts:
             extra.update(_get_namespace_from_ast(elt, globalns, localns))
-    elif (
-        isinstance(expr, ast.Subscript)
-        and isinstance(expr.value, ast.Name)
-        and expr.value.id in {"list", "List"}
-    ):
+    elif _is_subscript_of(expr, {"list", "List"}):
         extra.update(_get_namespace_from_ast(expr.slice, globalns, localns))
-    elif (
-        isinstance(expr, ast.Subscript)
-        and isinstance(expr.value, ast.Name)
-        and expr.value.id == "Annotated"
-    ):
+    elif _is_subscript_of(expr, {"Annotated"}):
         extra.update(_get_namespace_from_annotated(expr, globalns, localns))
     elif isinstance(expr, ast.Subscript):
         expr_slice = _get_subscript_slice(expr)

@@ -37,6 +37,7 @@ if TYPE_CHECKING:
         GraphQLInputType,
     )
 
+    from strawberry.types.base import StrawberryObjectDefinition
     from strawberry.types.field import StrawberryField
 
 __all__ = ["ast_from_value"]
@@ -115,6 +116,19 @@ def get_field_value(
     return Undefined
 
 
+def _is_maybe_field(
+    type_definition: StrawberryObjectDefinition | None, field_name: str
+) -> bool:
+    """Return True if `field_name` is declared as a `Maybe` field on the type."""
+    if type_definition is None:
+        return False
+
+    strawberry_field = type_definition.get_field(field_name)
+    return strawberry_field is not None and isinstance(
+        strawberry_field.type, StrawberryMaybe
+    )
+
+
 def object_to_shallow_dict(value: Any) -> dict[str, Any]:
     type_definition = (
         value.__strawberry_definition__ if has_object_definition(value) else None
@@ -126,12 +140,7 @@ def object_to_shallow_dict(value: Any) -> dict[str, Any]:
         if field_value is strawberry.UNSET:
             continue
 
-        if (
-            field_value is None
-            and type_definition is not None
-            and (strawberry_field := type_definition.get_field(field.name)) is not None
-            and isinstance(strawberry_field.type, StrawberryMaybe)
-        ):
+        if field_value is None and _is_maybe_field(type_definition, field.name):
             continue
 
         if isinstance(field_value, strawberry.Some):
